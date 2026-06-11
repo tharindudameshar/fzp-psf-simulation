@@ -621,13 +621,124 @@ def run_simulation(optics: Optics, *, show: bool = True) -> dict:
     }
 
 
+def phase_level_index(r: np.ndarray, optics: Optics) -> np.ndarray:
+    """Integer phase level 0 … n_levels-1 at each radius."""
+    wrapped = continuous_fzp_phase(r, optics)
+    level = np.floor(optics.n_levels * wrapped / (2 * np.pi)).astype(int)
+    return np.clip(level, 0, optics.n_levels - 1)
+
+
+def etch_depth_from_phase(phase_rad: np.ndarray, wavelength: float, n_material: float) -> np.ndarray:
+    """Physical etch depth in phase-only material: h = phi * lambda / (2*pi*(n-1))."""
+    return phase_rad * wavelength / (2 * np.pi * (n_material - 1))
+
+
+def plot_fzp_structure(
+    optics: Optics,
+    *,
+    n_material: float = 1.46,
+    n_pixels: int = 1024,
+    out_path: str = "fzp_structure.png",
+) -> str:
+    """
+    Visualize the actual 4-level FZP surface: top view, cross-section, zone radii.
+    """
+    radius = optics.diameter / 2
+    span = optics.diameter * 1.05
+    coords = np.linspace(-span / 2, span / 2, n_pixels)
+    x, y = np.meshgrid(coords, coords, indexing="xy")
+    r = np.hypot(x, y)
+    aperture = r <= radius
+
+    levels = phase_level_index(r, optics)
+    phase = multilevel_fzp_phase(r, optics)
+    depth = etch_depth_from_phase(phase, optics.wavelength, n_material)
+
+    levels_plot = np.where(aperture, levels, np.nan)
+    depth_plot = np.where(aperture, depth * 1e6, np.nan)  # µm
+
+    n_zones = int(np.floor(radius**2 / (optics.wavelength * optics.focal_length)))
+    zone_bounds = zone_radii(optics.wavelength, optics.focal_length, n_zones)
+
+    r_line = np.linspace(0, radius, 8192)
+    phase_line = multilevel_fzp_phase(r_line, optics)
+    depth_line = etch_depth_from_phase(phase_line, optics.wavelength, n_material)
+    level_line = phase_level_index(r_line, optics)
+
+    fig, axes = plt.subplots(1, 3, figsize=(14, 4.8))
+
+    im0 = axes[0].imshow(
+        levels_plot,
+        extent=[coords[0] * 1e3, coords[-1] * 1e3, coords[0] * 1e3, coords[-1] * 1e3],
+        cmap="viridis",
+        origin="lower",
+        vmin=0,
+        vmax=optics.n_levels - 1,
+        interpolation="nearest",
+    )
+    axes[0].set_title("Top view — 4 phase levels")
+    axes[0].set_xlabel("x (mm)")
+    axes[0].set_ylabel("y (mm)")
+    axes[0].set_aspect("equal")
+    c0 = plt.colorbar(im0, ax=axes[0], fraction=0.046)
+    c0.set_label("level (0–3)")
+
+    im1 = axes[1].imshow(
+        depth_plot,
+        extent=[coords[0] * 1e3, coords[-1] * 1e3, coords[0] * 1e3, coords[-1] * 1e3],
+        cmap="terrain",
+        origin="lower",
+        interpolation="nearest",
+    )
+    axes[1].set_title(f"Etch depth in fused silica (n={n_material})")
+    axes[1].set_xlabel("x (mm)")
+    axes[1].set_ylabel("y (mm)")
+    axes[1].set_aspect("equal")
+    c1 = plt.colorbar(im1, ax=axes[1], fraction=0.046)
+    c1.set_label("depth (µm)")
+
+    axes[2].plot(r_line * 1e3, depth_line * 1e6, lw=0.6, color="C0")
+    axes[2].set_xlabel("radius (mm)")
+    axes[2].set_ylabel("etch depth (µm)")
+    axes[2].set_title("Radial cross-section")
+    axes[2].set_xlim(0, radius * 1e3)
+    axes[2].grid(True, alpha=0.3)
+    for zb in zone_bounds[:: max(1, len(zone_bounds) // 12)]:
+        axes[2].axvline(zb * 1e3, color="k", lw=0.3, alpha=0.25)
+    step_depth = etch_depth_from_phase(
+        np.array([2 * np.pi / optics.n_levels]), optics.wavelength, n_material
+    )[0]
+    axes[2].axhline(step_depth * 1e6, color="C1", ls="--", lw=1, alpha=0.8,
+                    label=f"level step ≈ {step_depth*1e6:.2f} µm")
+    axes[2].legend(fontsize=8)
+
+    fig.suptitle(
+        f"FZP structure: D={optics.diameter*1e3:.1f} mm, f={optics.focal_length:.2f} m, "
+        f"λ={optics.wavelength*1e9:.0f} nm, {n_zones} zones, {optics.n_levels} levels",
+        y=1.02,
+    )
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=180, bbox_inches="tight")
+    plt.close(fig)
+
+    print(f"Lens structure plot: {out_path}")
+    print(f"  Phase levels: 0, π/2, π, 3π/2  →  4 discrete etch steps")
+    print(f"  Step height (fused silica): ≈ {step_depth*1e9:.0f} nm")
+    print(f"  First zone outer radii (mm): {zone_bounds[:5]*1e3}")
+    return out_path
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Simulate FZP focal-plane PSF via Hankel transform.")
     parser.add_argument("--radial", type=int, default=16384, help="Radial pupil samples.")
+    parser.add_argument("--structure", action="store_true", help="Plot FZP lens structure only.")
     parser.add_argument("--no-show", action="store_true", help="Save figure only.")
     args = parser.parse_args()
 
     optics = Optics(n_radial=args.radial)
+    if args.structure:
+        plot_fzp_structure(optics)
+        return
     run_simulation(optics, show=not args.no_show)
 
 
