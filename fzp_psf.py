@@ -127,6 +127,10 @@ def on_axis_field_vs_z(
     k = 2 * np.pi / optics.wavelength
     fields = np.empty(z_values.size, dtype=complex)
     for i, z in enumerate(z_values):
+        if z == 0:
+            # Pupil plane: on-axis transmitted field at r = 0
+            fields[i] = pupil[0]
+            continue
         defocus = np.exp(1j * k * r**2 / 2 * (1 / z - 1 / optics.focal_length))
         integrand = pupil * defocus * r
         fields[i] = (2 * np.pi / (1j * optics.wavelength * z)) * trapezoid(integrand, r)
@@ -287,13 +291,14 @@ def run_axial_propagation(
     optics: Optics,
     r: np.ndarray,
     *,
-    z_span: tuple[float, float] = (0.85, 1.15),
-    n_z: int = 401,
-    plane_z_factors: tuple[float, ...] = (0.92, 0.96, 1.0, 1.04, 1.08),
+    z_min_m: float = 0.0,
+    z_max_m: float = 1.15,
+    n_z: int = 1151,
+    plane_z_factors: tuple[float, ...] = (0.25, 0.5, 1.0, 1.04, 1.08),
 ) -> dict:
     """Propagate along the optical axis and build plots + npz export."""
     f = optics.focal_length
-    z_values = np.linspace(z_span[0] * f, z_span[1] * f, n_z)
+    z_values = np.linspace(z_min_m, z_max_m, n_z)
 
     pupil_fzp = radial_pupil(r, optics, mode="fzp")
     pupil_ideal = radial_pupil(r, optics, mode="ideal")
@@ -303,8 +308,12 @@ def run_axial_propagation(
     i_fzp = intensity(field_fzp)
     i_ideal = intensity(field_ideal)
 
-    z_peak_fzp = z_values[np.argmax(i_fzp)]
-    z_peak_ideal = z_values[np.argmax(i_ideal)]
+    # Peak search in focal region (paraxial model diverges for z << f)
+    focal_win = (z_values >= 0.5 * f) & (z_values <= z_max_m)
+    z_peak_fzp = z_values[focal_win][np.argmax(i_fzp[focal_win])]
+    z_peak_ideal = z_values[focal_win][np.argmax(i_ideal[focal_win])]
+    norm_fzp = i_fzp[focal_win].max()
+    norm_ideal = i_ideal[focal_win].max()
 
     r0 = airy_first_zero(optics.wavelength, optics.diameter, optics.focal_length)
     display_radius = 8 * r0
@@ -348,38 +357,65 @@ def run_axial_propagation(
         display_radius * 1e6,
     )
 
-    fig_ax, ax_ax = plt.subplots(figsize=(9, 4.5))
-    ax_ax.plot(z_values * 1e3, i_fzp / i_fzp.max(), label="4-level FZP", lw=1.5)
-    ax_ax.plot(z_values * 1e3, i_ideal / i_ideal.max(), label="Ideal FZP", lw=1.5, alpha=0.85)
-    ax_ax.axvline(f * 1e3, color="k", ls="--", lw=0.8, alpha=0.5, label="design f")
-    ax_ax.axvline(z_peak_fzp * 1e3, color="C0", ls=":", lw=1.0, alpha=0.8, label=f"FZP peak ({z_peak_fzp*1e3:.1f} mm)")
-    ax_ax.set_xlabel("z from FZP (mm)")
-    ax_ax.set_ylabel("I(0,0,z) / I_max")
-    ax_ax.set_title("On-axis intensity along optical axis")
-    ax_ax.legend(fontsize=8)
-    ax_ax.grid(True, alpha=0.3)
+    fig_ax, axes = plt.subplots(2, 1, figsize=(9, 7), gridspec_kw={"height_ratios": [1, 1.2]})
+
+    axes[0].semilogy(
+        z_values * 1e3,
+        np.maximum(i_fzp / norm_fzp, 1e-12),
+        label="4-level FZP",
+        lw=1.2,
+    )
+    axes[0].semilogy(
+        z_values * 1e3,
+        np.maximum(i_ideal / norm_ideal, 1e-12),
+        label="Ideal FZP",
+        lw=1.2,
+        alpha=0.85,
+    )
+    axes[0].axvline(f * 1e3, color="k", ls="--", lw=0.8, alpha=0.5, label="design f")
+    axes[0].set_xlim(z_min_m * 1e3, z_max_m * 1e3)
+    axes[0].set_xlabel("z from FZP (mm)")
+    axes[0].set_ylabel("I(0,0,z) / I_focus")
+    axes[0].set_title("On-axis intensity, 0–1150 mm (log scale)")
+    axes[0].legend(fontsize=8)
+    axes[0].grid(True, alpha=0.3, which="both")
+
+    zoom_win = (z_values >= 0.85 * f) & (z_values <= z_max_m)
+    z_zoom = z_values[zoom_win]
+    axes[1].plot(z_zoom * 1e3, i_fzp[zoom_win] / norm_fzp, label="4-level FZP", lw=1.5)
+    axes[1].plot(z_zoom * 1e3, i_ideal[zoom_win] / norm_ideal, label="Ideal FZP", lw=1.5, alpha=0.85)
+    axes[1].axvline(f * 1e3, color="k", ls="--", lw=0.8, alpha=0.5, label="design f")
+    axes[1].axvline(
+        z_peak_fzp * 1e3, color="C0", ls=":", lw=1.0, alpha=0.8, label=f"FZP peak ({z_peak_fzp*1e3:.1f} mm)"
+    )
+    axes[1].set_xlim(0.85 * f * 1e3, z_max_m * 1e3)
+    axes[1].set_xlabel("z from FZP (mm)")
+    axes[1].set_ylabel("I(0,0,z) / I_focus")
+    axes[1].set_title("Focus region (linear scale)")
+    axes[1].legend(fontsize=8)
+    axes[1].grid(True, alpha=0.3)
     fig_ax.tight_layout()
     axial_fig_path = "axial_intensity.png"
     fig_ax.savefig(axial_fig_path, dpi=180, bbox_inches="tight")
     plt.close(fig_ax)
 
-    fig_planes, axes = plt.subplots(2, n_planes, figsize=(2.6 * n_planes, 5.5))
+    fig_planes, plane_axes = plt.subplots(2, n_planes, figsize=(2.6 * n_planes, 5.5))
     if n_planes == 1:
-        axes = np.array([[axes[0]], [axes[1]]])
+        plane_axes = np.array([[plane_axes[0]], [plane_axes[1]]])
     for j, z in enumerate(plane_z):
-        im0 = axes[0, j].imshow(plane_maps_fzp[j], extent=extent, cmap="inferno", origin="lower")
-        axes[0, j].set_title(f"FZP\nz = {z*1e3:.0f} mm", fontsize=9)
-        axes[0, j].set_xlabel("x (µm)")
+        im0 = plane_axes[0, j].imshow(plane_maps_fzp[j], extent=extent, cmap="inferno", origin="lower")
+        plane_axes[0, j].set_title(f"FZP\nz = {z*1e3:.0f} mm", fontsize=9)
+        plane_axes[0, j].set_xlabel("x (µm)")
         if j == 0:
-            axes[0, j].set_ylabel("y (µm)")
-        plt.colorbar(im0, ax=axes[0, j], fraction=0.046)
+            plane_axes[0, j].set_ylabel("y (µm)")
+        plt.colorbar(im0, ax=plane_axes[0, j], fraction=0.046)
 
-        im1 = axes[1, j].imshow(plane_maps_ideal[j], extent=extent, cmap="inferno", origin="lower")
-        axes[1, j].set_title(f"Ideal\nz = {z*1e3:.0f} mm", fontsize=9)
-        axes[1, j].set_xlabel("x (µm)")
+        im1 = plane_axes[1, j].imshow(plane_maps_ideal[j], extent=extent, cmap="inferno", origin="lower")
+        plane_axes[1, j].set_title(f"Ideal\nz = {z*1e3:.0f} mm", fontsize=9)
+        plane_axes[1, j].set_xlabel("x (µm)")
         if j == 0:
-            axes[1, j].set_ylabel("y (µm)")
-        plt.colorbar(im1, ax=axes[1, j], fraction=0.046)
+            plane_axes[1, j].set_ylabel("y (µm)")
+        plt.colorbar(im1, ax=plane_axes[1, j], fraction=0.046)
 
     fig_planes.suptitle("I(x, y) at multiple z planes along optical axis", y=1.02)
     fig_planes.tight_layout()
@@ -391,7 +427,7 @@ def run_axial_propagation(
     print("Axial intensity along optical axis:")
     print(f"  data:  {export_paths['npz']}")
     print(f"         keys: z_m, intensity_on_axis_fzp/ideal, z_planes_m, intensity_planes_*")
-    print(f"  plot:  {axial_fig_path}  (on-axis I(z), {z_span[0]*100:.0f}–{z_span[1]*100:.0f}% of f)")
+    print(f"  plot:  {axial_fig_path}  (on-axis I(z), {z_min_m*1e3:.0f}–{z_max_m*1e3:.0f} mm)")
     print(f"         {planes_fig_path}  (2D maps at {n_planes} z planes)")
     print(f"  FZP peak on-axis: z = {z_peak_fzp*1e3:.2f} mm (design f = {f*1e3:.0f} mm)")
     print(f"  Ideal peak on-axis: z = {z_peak_ideal*1e3:.2f} mm")
